@@ -530,11 +530,18 @@ final class AppModel {
         downloading = false
         downloadingId = nil
         map.setLoadedPacks(Set(packages.map(\.id)))
+        if mapsPromptDone, let view = package.view, view.count == 3 {
+            map.focusCountry(package.id, view: view)
+        }
     }
 
     private func activate(_ package: MapPackage, download: Bool, picked: Bool) async {
         var failed = false
-        for file in package.files {
+        // Open the basemap first so street detail appears before the heavier layers finish.
+        let ordered = package.files.sorted { lhs, rhs in
+            (lhs.key == "map" ? 0 : 1) < (rhs.key == "map" ? 0 : 1)
+        }
+        for file in ordered {
             let local = Store.file(package.id, file.file)
             if !download {
                 guard downloads.present(file, at: local) || FileManager.default.fileExists(atPath: local.path) else {
