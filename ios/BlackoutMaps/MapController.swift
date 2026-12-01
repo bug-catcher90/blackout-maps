@@ -81,6 +81,8 @@ final class MapController: NSObject, MLNMapViewDelegate {
     private let europeCenter = CLLocationCoordinate2D(latitude: 54, longitude: 8)
     private var loadedPacks: Set<String> = ["portugal"]
     private var countryTemplate: Data?
+    private var basemapArchive: URL?
+    private var pendingBasemap: URL?
 
     func makeView(opening _: Coord?) -> MLNMapView {
         if let mapView { return mapView }
@@ -107,22 +109,70 @@ final class MapController: NSObject, MLNMapViewDelegate {
     }
 
     func load(archive: URL, glyphs: String) {
+        basemapArchive = archive
+        pendingBasemap = nil
         let world = Bundle.main.url(forResource: "world", withExtension: "pmtiles").map { "pmtiles://\($0.absoluteString)" } ?? ""
         let countries = Bundle.main.url(forResource: "countries", withExtension: "geojson")?.absoluteString ?? ""
         let json = MapStyle.json(archive: "pmtiles://\(archive.absoluteString)", glyphs: glyphs, world: world, countries: countries)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("mapa-style.json")
         try? json.write(to: url, atomically: true, encoding: .utf8)
         pendingStyle = url
+        styleReady = false
         mapView?.styleURL = url
+    }
+
+    // Switching country swaps only the basemap source. Reloading the whole style while the
+    // first one is still loading leaves every symbol layer (labels and POI icons) blank.
+    func setBasemap(_ archive: URL?) {
+        guard let archive else {
+            pendingBasemap = nil
+            return
+        }
+        if styleReady, let style = mapView?.style {
+            swapBasemap(style, archive: archive)
+        } else {
+            pendingBasemap = archive
+        }
     }
 
     func mapView(_ mapView: MLNMapView, didFinishLoading style: MLNStyle) {
         install(style)
         styleReady = true
+        if let pendingBasemap {
+            let next = pendingBasemap
+            self.pendingBasemap = nil
+            swapBasemap(style, archive: next)
+        }
         applyCountryColors()
         applyCountryColorVisibility()
         if !userMoved { framed = false }
         applyOpening()
+    }
+
+    private func swapBasemap(_ style: MLNStyle, archive: URL) {
+        if basemapArchive == archive { return }
+        let order = style.layers.map(\.identifier)
+        let own = style.layers.compactMap { layer -> MLNStyleLayer? in
+            (layer as? MLNForegroundStyleLayer)?.sourceIdentifier == "protomaps" ? layer : nil
+        }
+        own.forEach { style.removeLayer($0) }
+        if let existing = style.source(withIdentifier: "protomaps") {
+            style.removeSource(existing)
+        }
+        let source = MLNVectorTileSource(
+            identifier: "protomaps",
+            configurationURLString: "pmtiles://\(archive.absoluteString)"
+        )
+        style.addSource(source)
+        for layer in own {
+            let above = order.drop(while: { $0 != layer.identifier }).dropFirst().first { style.layer(withIdentifier: $0) != nil }
+            if let above, let below = style.layer(withIdentifier: above) {
+                style.insertLayer(layer, below: below)
+            } else {
+                style.addLayer(layer)
+            }
+        }
+        basemapArchive = archive
     }
 
     func applyOpening() {
@@ -148,8 +198,14 @@ final class MapController: NSObject, MLNMapViewDelegate {
         applyCountryColors()
     }
 
-    func focusCountry(_ id: String, done: (() -> Void)? = nil) {
-        guard let frame = CountryFrame.lookup(id), let mapView else {
+    func focusCountry(_ id: String, view: [Double]? = nil, done: (() -> Void)? = nil) {
+        let frame: (lat: Double, lon: Double, zoom: Double)?
+        if let view, view.count == 3 {
+            frame = (view[1], view[0], view[2])
+        } else {
+            frame = CountryFrame.lookup(id)
+        }
+        guard let frame, let mapView else {
             done?()
             return
         }
@@ -181,7 +237,7 @@ final class MapController: NSObject, MLNMapViewDelegate {
         }
         object["features"] = features
         guard let next = try? JSONSerialization.data(withJSONObject: object),
-              let shape = try? MLNShape(data: next, encoding: .utf8) else { return }
+              let shape = try? MLNShape(data: next, encoding: String.Encoding.utf8.rawValue) else { return }
         source.shape = shape
     }
 

@@ -523,7 +523,7 @@ final class AppModel {
         let saved = activePackageId.flatMap { id in packages.first { $0.id == id } }
         let package = saved ?? packages.first { $0.autoload == true }
         guard let package else { return }
-        let ready = package.files.allSatisfy { FileManager.default.fileExists(atPath: Store.file(package.id, $0.file).path) }
+        let ready = package.files.allSatisfy { downloads.present($0, at: Store.file(package.id, $0.file)) }
         downloading = !ready
         downloadingId = ready ? nil : package.id
         await activate(package, download: !ready, picked: false)
@@ -537,12 +537,17 @@ final class AppModel {
         for file in package.files {
             let local = Store.file(package.id, file.file)
             if !download {
-                guard FileManager.default.fileExists(atPath: local.path) else { failed = true; continue }
+                guard downloads.present(file, at: local) || FileManager.default.fileExists(atPath: local.path) else {
+                    failed = true
+                    continue
+                }
                 do { try await openPack(file, local) } catch { failed = true }
                 continue
             }
             await fetch(file, package: package.id, then: nil)
-            if !FileManager.default.fileExists(atPath: local.path) { failed = true }
+            if !downloads.present(file, at: local) && !FileManager.default.fileExists(atPath: local.path) {
+                failed = true
+            }
         }
         if !failed {
             activePackageId = package.id
@@ -577,7 +582,8 @@ final class AppModel {
         let id = pendingPack
         pendingPack = ""
         holdCompass = true
-        map.focusCountry(id) { [weak self] in
+        let view = packages.first(where: { $0.id == id })?.view
+        map.focusCountry(id, view: view) { [weak self] in
             self?.holdCompass = false
         }
         return true
@@ -604,6 +610,8 @@ final class AppModel {
     private func openPack(_ pack: RemotePack, _ url: URL) async throws {
         let engine = engine
         switch pack.key {
+        case "map":
+            map.setBasemap(url)
         case "roads":
             try await Task.detached { try engine.openBuffer(name: "roads", url: url, call: "openRoads") }.value
             roadsReady = true

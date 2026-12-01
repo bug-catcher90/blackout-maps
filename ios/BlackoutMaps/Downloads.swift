@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum Store {
@@ -12,21 +13,68 @@ enum Store {
     static func file(_ package: String, _ name: String) -> URL { directory(package).appendingPathComponent(name) }
 }
 
+struct RemotePart: Codable, Hashable {
+    var url: URL
+    var bytes: Int
+    var sha256: String
+}
+
 struct RemotePack: Codable, Hashable {
     var key: String
-    var url: URL
+    var url: URL?
     var file: String
     var gzip: Bool
     var bytes: Int?
     var label: String
+    var sha256: String?
+    var parts: [RemotePart] = []
+
+    var downloadParts: [RemotePart] {
+        if !parts.isEmpty { return parts }
+        guard let url else { return [] }
+        return [RemotePart(url: url, bytes: bytes ?? 0, sha256: sha256 ?? "")]
+    }
 }
 
-struct MapPackage: Identifiable, Codable, Hashable {
+struct MapPackage: Identifiable, Hashable {
     var id: String
     var name: String
     var flag: String
     var autoload: Bool?
     var files: [RemotePack]
+    var country: String?
+    var view: [Double]?
+}
+
+extension MapPackage: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case id, name, flag, autoload, files, assets, country, view
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        flag = try container.decode(String.self, forKey: .flag)
+        autoload = try container.decodeIfPresent(Bool.self, forKey: .autoload)
+        // Current catalogs put every layer in `assets`; `files` is the 1.0 single-URL list.
+        files = try container.decodeIfPresent([RemotePack].self, forKey: .assets)
+            ?? container.decodeIfPresent([RemotePack].self, forKey: .files)
+            ?? []
+        country = try container.decodeIfPresent(String.self, forKey: .country)
+        view = try container.decodeIfPresent([Double].self, forKey: .view)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(flag, forKey: .flag)
+        try container.encodeIfPresent(autoload, forKey: .autoload)
+        try container.encode(files, forKey: .assets)
+        try container.encodeIfPresent(country, forKey: .country)
+        try container.encodeIfPresent(view, forKey: .view)
+    }
 }
 
 enum BaseFiles {
@@ -162,51 +210,172 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
 
     func prepare(_ pack: RemotePack, package: String) async throws -> URL {
         let dest = Store.file(package, pack.file)
-        let mark = UserDefaults.standard.dictionary(forKey: "blackout-\(package)-\(pack.key)")
-        let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.intValue ?? 0
-        let marked = mark?["size"] as? Int
-        let complete = (mark?["complete"] as? Bool) == true && size > 0 && marked == size && (pack.bytes == nil || size == pack.bytes)
-        if complete {
-            let remote = (try? await head(pack.url)) ?? 0
-            if remote == 0 || remote == mark?["gzipSize"] as? Int { return dest }
-        }
+        if present(pack, at: dest) { return dest }
         onStatus(pack.key, pack.label, nil)
-        let partial = Store.file(package, pack.file + ".part")
-        let downloaded = try await download(pack.url, to: partial) { [weak self] written, expected in
-            let amount: String
-            if pack.key == "map", expected > 0 {
-                amount = "\(min(100, Int((Double(written) / Double(expected) * 100).rounded())))%"
-            } else {
-                amount = "\(written / 1_000_000) MB"
+        let parts = pack.downloadParts
+        guard !parts.isEmpty else { throw EngineError("url") }
+        if parts.count > 1 || pack.sha256 != nil || (pack.url == nil && !pack.parts.isEmpty) {
+            try await fetchParts(pack, parts: parts, dest: dest)
+        } else {
+            guard let url = pack.url ?? parts.first?.url else { throw EngineError("url") }
+            let partial = Store.file(package, pack.file + ".part")
+            let downloaded = try await download(url, to: partial) { [weak self] written, expected in
+                self?.report(pack, written: written, expected: expected)
             }
-            self?.onStatus(pack.key, pack.label, amount)
-        }
-        let gzipSize = (try? FileManager.default.attributesOfItem(atPath: downloaded.path)[.size] as? NSNumber)?.intValue ?? 0
-        if pack.gzip {
-            let code = PTGunzip(downloaded, dest)
-            try? FileManager.default.removeItem(at: downloaded)
-            if code != 0 { throw EngineError("gzip") }
-        } else if downloaded != dest {
-            try? FileManager.default.removeItem(at: dest)
-            try FileManager.default.moveItem(at: downloaded, to: dest)
+            if pack.gzip {
+                let code = PTGunzip(downloaded, dest)
+                try? FileManager.default.removeItem(at: downloaded)
+                if code != 0 { throw EngineError("gzip") }
+            } else if downloaded != dest {
+                try? FileManager.default.removeItem(at: dest)
+                try FileManager.default.moveItem(at: downloaded, to: dest)
+            }
         }
         let finalSize = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.intValue ?? 0
         if let bytes = pack.bytes, finalSize != bytes { throw EngineError("short") }
         if finalSize == 0 { throw EngineError("short") }
-        UserDefaults.standard.set(["size": finalSize, "gzipSize": gzipSize, "complete": true], forKey: "blackout-\(package)-\(pack.key)")
+        if let sha = pack.sha256, (try? sha256File(dest)) != sha {
+            try? FileManager.default.removeItem(at: dest)
+            throw EngineError("checksum")
+        }
+        if let sha = pack.sha256 {
+            try? sha.write(to: checksumFile(dest), atomically: true, encoding: .utf8)
+        }
         return dest
     }
 
-    private func head(_ url: URL) async throws -> Int {
-        var request = URLRequest(url: url)
-        request.httpMethod = "HEAD"
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        let (_, response) = try await URLSession.shared.data(for: request)
-        return Int((response as? HTTPURLResponse)?.expectedContentLength ?? 0)
+    func present(_ pack: RemotePack, at dest: URL) -> Bool {
+        let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.intValue ?? 0
+        if let bytes = pack.bytes {
+            if size != bytes { return false }
+        } else if size <= 0 {
+            return false
+        }
+        guard let sha = pack.sha256 else { return true }
+        let mark = checksumFile(dest)
+        if let saved = try? String(contentsOf: mark, encoding: .utf8), saved.trimmingCharacters(in: .whitespacesAndNewlines) == sha {
+            return true
+        }
+        guard let actual = try? sha256File(dest), actual == sha else { return false }
+        try? sha.write(to: mark, atomically: true, encoding: .utf8)
+        return true
     }
 
-    private func download(_ url: URL, to dest: URL, progress: @escaping (Int64, Int64) -> Void) async throws -> URL {
-        try await withCheckedThrowingContinuation { continuation in
+    private func fetchParts(_ pack: RemotePack, parts: [RemotePart], dest: URL) async throws {
+        let dir = dest.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let total = parts.reduce(0) { $0 + max($1.bytes, 0) }
+        var before = 0
+        var partFiles: [URL] = []
+        for (index, part) in parts.enumerated() {
+            let file = dir.appendingPathComponent(String(format: "%@.%03d.part", dest.lastPathComponent, index))
+            let verified = URL(fileURLWithPath: file.path + ".ok")
+            let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.intValue ?? 0
+            let ok = (try? String(contentsOf: verified, encoding: .utf8)) == part.sha256
+            if !(size == part.bytes && ok) {
+                try? FileManager.default.removeItem(at: verified)
+                if size > part.bytes { try? FileManager.default.removeItem(at: file) }
+                if size == part.bytes, (try? sha256File(file)) != part.sha256 {
+                    try? FileManager.default.removeItem(at: file)
+                }
+                let have = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.intValue ?? 0
+                if have < part.bytes {
+                    _ = try await download(part.url, to: file, resumeFrom: have) { [weak self] written, _ in
+                        self?.report(pack, written: Int64(before) + written, expected: Int64(total))
+                    }
+                }
+                let got = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.intValue ?? 0
+                if got != part.bytes || (try? sha256File(file)) != part.sha256 {
+                    try? FileManager.default.removeItem(at: file)
+                    throw EngineError("checksum")
+                }
+                try? part.sha256.write(to: verified, atomically: true, encoding: .utf8)
+            }
+            before += part.bytes
+            report(pack, written: Int64(before), expected: Int64(total))
+            partFiles.append(file)
+        }
+        let tmp = dir.appendingPathComponent(dest.lastPathComponent + ".tmp")
+        try? FileManager.default.removeItem(at: tmp)
+        if pack.gzip {
+            let joined = dir.appendingPathComponent(dest.lastPathComponent + ".joined")
+            try? FileManager.default.removeItem(at: joined)
+            FileManager.default.createFile(atPath: joined.path, contents: nil)
+            let joinHandle = try FileHandle(forWritingTo: joined)
+            for file in partFiles {
+                try appendFile(file, onto: joinHandle)
+            }
+            try joinHandle.close()
+            FileManager.default.createFile(atPath: tmp.path, contents: nil)
+            let code = PTGunzip(joined, tmp)
+            try? FileManager.default.removeItem(at: joined)
+            if code != 0 { throw EngineError("gzip") }
+        } else {
+            FileManager.default.createFile(atPath: tmp.path, contents: nil)
+            let out = try FileHandle(forWritingTo: tmp)
+            for file in partFiles {
+                try appendFile(file, onto: out)
+            }
+            try out.close()
+        }
+        let finalSize = (try? FileManager.default.attributesOfItem(atPath: tmp.path)[.size] as? NSNumber)?.intValue ?? 0
+        if let bytes = pack.bytes, finalSize != bytes {
+            try? FileManager.default.removeItem(at: tmp)
+            throw EngineError("checksum")
+        }
+        if let sha = pack.sha256, (try? sha256File(tmp)) != sha {
+            try? FileManager.default.removeItem(at: tmp)
+            throw EngineError("checksum")
+        }
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.moveItem(at: tmp, to: dest)
+        for file in partFiles {
+            try? FileManager.default.removeItem(at: URL(fileURLWithPath: file.path + ".ok"))
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    private func appendFile(_ source: URL, onto handle: FileHandle) throws {
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        while true {
+            let chunk = input.readData(ofLength: 1 << 20)
+            if chunk.isEmpty { break }
+            try handle.write(contentsOf: chunk)
+        }
+    }
+
+    private func report(_ pack: RemotePack, written: Int64, expected: Int64) {
+        let amount: String
+        if pack.key == "map", expected > 0 {
+            amount = "\(min(100, Int((Double(written) / Double(expected) * 100).rounded())))%"
+        } else {
+            amount = "\(written / 1_000_000) MB"
+        }
+        onStatus(pack.key, pack.label, amount)
+    }
+
+    private func checksumFile(_ dest: URL) -> URL {
+        URL(fileURLWithPath: dest.path + ".sha256")
+    }
+
+    private func sha256File(_ url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = handle.readData(ofLength: 1 << 20)
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func download(_ url: URL, to dest: URL, resumeFrom: Int = 0, progress: @escaping (Int64, Int64) -> Void) async throws -> URL {
+        if resumeFrom > 0 {
+            return try await downloadResumed(url, to: dest, resumeFrom: resumeFrom, progress: progress)
+        }
+        return try await withCheckedThrowingContinuation { continuation in
             let task = session.downloadTask(with: url)
             lock.lock()
             waits[task.taskIdentifier] = continuation
@@ -215,6 +384,49 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
             objc_setAssociatedObject(task, &ProgressKey.token, ProgressBox(progress), .OBJC_ASSOCIATION_RETAIN)
             task.resume()
         }
+    }
+
+    private func downloadResumed(_ url: URL, to dest: URL, resumeFrom: Int, progress: @escaping (Int64, Int64) -> Void) async throws -> URL {
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("bytes=\(resumeFrom)-", forHTTPHeaderField: "Range")
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw EngineError("http")
+        }
+        let append = resumeFrom > 0 && http.statusCode == 206
+        if !append { try? FileManager.default.removeItem(at: dest) }
+        if !FileManager.default.fileExists(atPath: dest.path) {
+            FileManager.default.createFile(atPath: dest.path, contents: nil)
+        }
+        let handle = try FileHandle(forWritingTo: dest)
+        defer { try? handle.close() }
+        if append {
+            try handle.seekToEnd()
+        } else {
+            try handle.truncate(atOffset: 0)
+        }
+        var got = Int64(append ? resumeFrom : 0)
+        let expected = http.expectedContentLength > 0
+            ? Int64(append ? resumeFrom : 0) + http.expectedContentLength
+            : -1
+        var buffer = Data()
+        buffer.reserveCapacity(1 << 16)
+        for try await byte in bytes {
+            buffer.append(byte)
+            if buffer.count >= 1 << 16 {
+                try handle.write(contentsOf: buffer)
+                got += Int64(buffer.count)
+                buffer.removeAll(keepingCapacity: true)
+                progress(got, expected)
+            }
+        }
+        if !buffer.isEmpty {
+            try handle.write(contentsOf: buffer)
+            got += Int64(buffer.count)
+            progress(got, expected)
+        }
+        return dest
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
